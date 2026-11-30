@@ -1,0 +1,132 @@
+{
+  "project": "Azure SQL to Snowflake Migration Validation",
+  "sample_size": 100,
+  "tables": [
+    {
+      "table": "Employees",
+      "primary_key": "EmployeeID",
+      "azure_row_count": 100000,
+      "snowflake_row_count": 100000,
+      "streamed_azure_rows": 100000,
+      "streamed_snowflake_rows": 100000,
+      "row_count_match": true,
+      "hash_comparison": {
+        "method": "SHA-256 digest over all rows ordered by primary key",
+        "azure_hash": "3a670f552cae05f090d99a86c599519733b86080b8c98eadeea0e0dc20cab781",
+        "snowflake_hash": "3a670f552cae05f090d99a86c599519733b86080b8c98eadeea0e0dc20cab781",
+        "match": true
+      },
+      "sample_size_requested": 100,
+      "sample_rows_compared": 100,
+      "sample_match": true,
+      "changed_sample_records": 0,
+      "changed_sample_cells": 0,
+      "sample_differences": [],
+      "columns_missing_in_snowflake": [],
+      "columns_missing_in_azure": [],
+      "columns_match": true,
+      "status": "PASS"
+    },
+    {
+      "table": "Customers",
+      "primary_key": "CustomerID",
+      "azure_row_count": 100000,
+      "snowflake_row_count": 100000,
+      "streamed_azure_rows": 100000,
+      "streamed_snowflake_rows": 100000,
+      "row_count_match": true,
+      "hash_comparison": {
+        "method": "SHA-256 digest over all rows ordered by primary key",
+        "azure_hash": "a7592dbdc5300545479ccf9c2471f81ae3cb27ca67902edfafe286a730b331b0",
+        "snowflake_hash": "a7592dbdc5300545479ccf9c2471f81ae3cb27ca67902edfafe286a730b331b0",
+        "match": true
+      },
+      "sample_size_requested": 100,
+      "sample_rows_compared": 100,
+      "sample_match": true,
+      "changed_sample_records": 0,
+      "changed_sample_cells": 0,
+      "sample_differences": [],
+      "columns_missing_in_snowflake": [],
+      "columns_missing_in_azure": [],
+      "columns_match": true,
+      "status": "PASS"
+    },
+    {
+      "table": "Products",
+      "primary_key": "ProductID",
+      "azure_row_count": 100000,
+      "snowflake_row_count": 100000,
+      "streamed_azure_rows": 100000,
+      "streamed_snowflake_rows": 100000,
+      "row_count_match": true,
+      "hash_comparison": {
+        "method": "SHA-256 digest over all rows ordered by primary key",
+        "azure_hash": "029b4dc612e83b09b4c00eb74af4d8ac381ed6c78b7fc40a4b3877ed4e98b25b",
+        "snowflake_hash": "029b4dc612e83b09b4c00eb74af4d8ac381ed6c78b7fc40a4b3877ed4e98b25b",
+        "match": true
+      },
+      "sample_size_requested": 100,
+      "sample_rows_compared": 100,
+      "sample_match": true,
+      "changed_sample_records": 0,
+      "changed_sample_cells": 0,
+      "sample_differences": [],
+      "columns_missing_in_snowflake": [],
+      "columns_missing_in_azure": [],
+      "columns_match": true,
+      "status": "PASS"
+    },
+    {
+      "table": "Orders",
+      "primary_key": "OrderID",
+      "azure_row_count": 100000,
+      "snowflake_row_count": 100000,
+      "streamed_azure_rows": 100000,
+      "streamed_snowflake_rows": 100000,
+      "row_count_match": true,
+      "hash_comparison": {
+        "method": "SHA-256 digest over all rows ordered by primary key",
+        "azure_hash": "6a666f7be9cc784b79f0cc75ce5fd166f6bb4d5f024bbc5942cb7a5c2f499c10",
+        "snowflake_hash": "6a666f7be9cc784b79f0cc75ce5fd166f6bb4d5f024bbc5942cb7a5c2f499c10",
+        "match": true
+      },
+      "sample_size_requested": 100,
+      "sample_rows_compared": 100,
+      "sample_match": true,
+      "changed_sample_records": 0,
+      "changed_sample_cells": 0,
+      "sample_differences": [],
+      "columns_missing_in_snowflake": [],
+      "columns_missing_in_azure": [],
+      "columns_match": true,
+      "status": "PASS"
+    },
+    {
+      "table": "Payments",
+      "primary_key": "PaymentID",
+      "azure_row_count": 100000,
+      "snowflake_row_count": 100000,
+      "streamed_azure_rows": 100000,
+      "streamed_snowflake_rows": 100000,
+      "row_count_match": true,
+      "hash_comparison": {
+        "method": "SHA-256 digest over all rows ordered by primary key",
+        "azure_hash": "c0251d9d735686dc2a153229918eb5de0800b25539492462e7cfb301e7112bd2",
+        "snowflake_hash": "c0251d9d735686dc2a153229918eb5de0800b25539492462e7cfb301e7112bd2",
+        "match": true
+      },
+      "sample_size_requested": 100,
+      "sample_rows_compared": 100,
+      "sample_match": true,
+      "changed_sample_records": 0,
+      "changed_sample_cells": 0,
+      "sample_differences": [],
+      "columns_missing_in_snowflake": [],
+      "columns_missing_in_azure": [],
+      "columns_match": true,
+      "status": "PASS"
+    }
+  ],
+  "overall_status": "PASS"
+}

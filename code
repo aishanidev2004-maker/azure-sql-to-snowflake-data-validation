@@ -1,0 +1,534 @@
+
+import os
+import json
+import hashlib
+import getpass
+from datetime import date, datetime
+from decimal import Decimal
+from collections import Counter
+
+import pyodbc
+import snowflake.connector
+from cryptography.hazmat.primitives import serialization
+
+
+# ---------------- CONFIGURATION ----------------
+
+AZURE_SERVER = "sqldatabasemig.database.windows.net"
+AZURE_DATABASE = "DS001"
+AZURE_SCHEMA = "SCH001"
+
+SNOWFLAKE_ACCOUNT = "KIRFTOR-OM28018"
+SNOWFLAKE_USER = "AISHANIDEV"
+SNOWFLAKE_WAREHOUSE = "COMPUTE_WH"
+SNOWFLAKE_DATABASE = "DS001"
+SNOWFLAKE_SCHEMA = "SCH001"
+
+PRIVATE_KEY_FILE = (
+    "/Users/aishanidev/validate_migration.py/"
+    "snowflake_fivetran_key.p8"
+)
+
+SAMPLE_SIZE = 100
+REPORT_FILE = "validation_report.json"
+
+TABLES = {
+    "Employees": "EmployeeID",
+    "Customers": "CustomerID",
+    "Products": "ProductID",
+    "Orders": "OrderID",
+    "Payments": "PaymentID",
+}
+
+# Fivetran metadata is excluded from business-data comparisons.
+EXCLUDED_COLUMNS = {
+    "_FIVETRAN_DELETED",
+    "_FIVETRAN_SYNCED",
+}
+
+
+# ---------------- NORMALIZATION ----------------
+
+def normalize(value):
+    """Convert database values to a consistent JSON-compatible form."""
+
+    if value is None:
+        return None
+
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+
+    if isinstance(value, Decimal):
+        return format(value, "f")
+
+    if isinstance(value, bytes):
+        return {"bytes_hex": value.hex()}
+
+    if isinstance(value, float):
+        if value != value:
+            return "NaN"
+        if value == float("inf"):
+            return "Infinity"
+        if value == float("-inf"):
+            return "-Infinity"
+        return format(value, ".17g")
+
+    return value
+
+
+def canonical_row(row):
+    return json.dumps(
+        [normalize(value) for value in row],
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        default=str,
+    )
+
+
+def quote_sql_server(name):
+    return "[" + name.replace("]", "]]") + "]"
+
+
+def quote_snowflake(name):
+    return '"' + name.replace('"', '""') + '"'
+
+
+# ---------------- AZURE SQL ----------------
+
+def connect_azure():
+    username = input("Azure SQL username: ").strip()
+    password = getpass.getpass("Azure SQL password: ")
+
+    connection_string = (
+        "DRIVER={ODBC Driver 18 for SQL Server};"
+        f"SERVER=tcp:{AZURE_SERVER},1433;"
+        f"DATABASE={AZURE_DATABASE};"
+        f"UID={username};"
+        f"PWD={password};"
+        "Encrypt=yes;"
+        "TrustServerCertificate=no;"
+        "Connection Timeout=30;"
+    )
+
+    return pyodbc.connect(connection_string)
+
+
+def get_azure_columns(connection, table):
+    cursor = connection.cursor()
+    cursor.execute(
+        """
+        SELECT COLUMN_NAME
+        FROM INFORMATION_SCHEMA.COLUMNS
+        WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
+        ORDER BY ORDINAL_POSITION
+        """,
+        AZURE_SCHEMA,
+        table,
+    )
+    columns = [row[0] for row in cursor.fetchall()]
+    cursor.close()
+    return columns
+
+
+def get_azure_count(connection, table):
+    cursor = connection.cursor()
+    sql = (
+        f"SELECT COUNT_BIG(*) FROM "
+        f"{quote_sql_server(AZURE_SCHEMA)}."
+        f"{quote_sql_server(table)}"
+    )
+    cursor.execute(sql)
+    count = int(cursor.fetchone()[0])
+    cursor.close()
+    return count
+
+
+def read_azure_rows(connection, table, columns, primary_key):
+    """Stream every row in primary-key order; retain only 100 sample rows."""
+
+    cursor = connection.cursor()
+    column_sql = ", ".join(quote_sql_server(c) for c in columns)
+
+    sql = (
+        f"SELECT {column_sql} FROM "
+        f"{quote_sql_server(AZURE_SCHEMA)}."
+        f"{quote_sql_server(table)} "
+        f"ORDER BY {quote_sql_server(primary_key)}"
+    )
+
+    cursor.execute(sql)
+
+    digest = hashlib.sha256()
+    sample = []
+    total = 0
+
+    while True:
+        batch = cursor.fetchmany(1000)
+        if not batch:
+            break
+
+        for row in batch:
+            values = tuple(row)
+            encoded = canonical_row(values).encode("utf-8")
+            digest.update(len(encoded).to_bytes(8, "big"))
+            digest.update(encoded)
+
+            if total < SAMPLE_SIZE:
+                sample.append(values)
+
+            total += 1
+
+    cursor.close()
+    return total, digest.hexdigest(), sample
+
+
+# ---------------- SNOWFLAKE ----------------
+
+def connect_snowflake():
+    with open(PRIVATE_KEY_FILE, "rb") as key_file:
+        key_data = key_file.read()
+
+    try:
+        private_key = serialization.load_pem_private_key(
+            key_data, password=None
+        )
+    except (TypeError, ValueError):
+        passphrase = getpass.getpass(
+            "Snowflake private-key passphrase (if encrypted): "
+        )
+        private_key = serialization.load_pem_private_key(
+            key_data,
+            password=passphrase.encode("utf-8"),
+        )
+
+    private_key_der = private_key.private_bytes(
+        encoding=serialization.Encoding.DER,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+
+    return snowflake.connector.connect(
+        account=SNOWFLAKE_ACCOUNT,
+        user=SNOWFLAKE_USER,
+        private_key=private_key_der,
+        warehouse=SNOWFLAKE_WAREHOUSE,
+        database=SNOWFLAKE_DATABASE,
+        schema=SNOWFLAKE_SCHEMA,
+    )
+
+
+def find_snowflake_table(connection, table):
+    cursor = connection.cursor()
+    cursor.execute(
+        """
+        SELECT TABLE_NAME
+        FROM INFORMATION_SCHEMA.TABLES
+        WHERE UPPER(TABLE_SCHEMA) = UPPER(%s)
+          AND UPPER(TABLE_NAME) = UPPER(%s)
+          AND TABLE_TYPE = 'BASE TABLE'
+        """,
+        (SNOWFLAKE_SCHEMA, table),
+    )
+    result = cursor.fetchone()
+    cursor.close()
+
+    if not result:
+        raise RuntimeError(
+            f"Snowflake table {SNOWFLAKE_SCHEMA}.{table} not found"
+        )
+
+    return result[0]
+
+
+def get_snowflake_columns(connection, actual_table):
+    cursor = connection.cursor()
+    cursor.execute(
+        """
+        SELECT COLUMN_NAME
+        FROM INFORMATION_SCHEMA.COLUMNS
+        WHERE UPPER(TABLE_SCHEMA) = UPPER(%s)
+          AND UPPER(TABLE_NAME) = UPPER(%s)
+        ORDER BY ORDINAL_POSITION
+        """,
+        (SNOWFLAKE_SCHEMA, actual_table),
+    )
+    columns = [row[0] for row in cursor.fetchall()]
+    cursor.close()
+    return columns
+
+
+def get_snowflake_count(connection, actual_table):
+    cursor = connection.cursor()
+    sql = (
+        f"SELECT COUNT(*) FROM "
+        f"{quote_snowflake(SNOWFLAKE_DATABASE)}."
+        f"{quote_snowflake(SNOWFLAKE_SCHEMA)}."
+        f"{quote_snowflake(actual_table)}"
+    )
+    cursor.execute(sql)
+    count = int(cursor.fetchone()[0])
+    cursor.close()
+    return count
+
+
+def read_snowflake_rows(
+    connection, actual_table, columns, primary_key
+):
+    """Stream every row in primary-key order; retain only 100 sample rows."""
+
+    cursor = connection.cursor()
+    column_sql = ", ".join(quote_snowflake(c) for c in columns)
+
+    sql = (
+        f"SELECT {column_sql} FROM "
+        f"{quote_snowflake(SNOWFLAKE_DATABASE)}."
+        f"{quote_snowflake(SNOWFLAKE_SCHEMA)}."
+        f"{quote_snowflake(actual_table)} "
+        f"ORDER BY {quote_snowflake(primary_key)}"
+    )
+
+    cursor.execute(sql)
+
+    digest = hashlib.sha256()
+    sample = []
+    total = 0
+
+    while True:
+        batch = cursor.fetchmany(1000)
+        if not batch:
+            break
+
+        for row in batch:
+            values = tuple(row)
+            encoded = canonical_row(values).encode("utf-8")
+            digest.update(len(encoded).to_bytes(8, "big"))
+            digest.update(encoded)
+
+            if total < SAMPLE_SIZE:
+                sample.append(values)
+
+            total += 1
+
+    cursor.close()
+    return total, digest.hexdigest(), sample
+
+
+# ---------------- VALIDATION ----------------
+
+def validate_table(azure, snowflake, table, primary_key):
+    print(f"\nValidating {table}...")
+
+    result = {
+        "table": table,
+        "primary_key": primary_key,
+    }
+
+    try:
+        azure_columns = get_azure_columns(azure, table)
+        snowflake_table = find_snowflake_table(snowflake, table)
+        snowflake_columns = get_snowflake_columns(
+            snowflake, snowflake_table
+        )
+
+        azure_map = {
+            c.upper(): c
+            for c in azure_columns
+            if c.upper() not in EXCLUDED_COLUMNS
+        }
+        snowflake_map = {
+            c.upper(): c
+            for c in snowflake_columns
+            if c.upper() not in EXCLUDED_COLUMNS
+        }
+
+        azure_names = set(azure_map)
+        snowflake_names = set(snowflake_map)
+
+        common_names = sorted(azure_names & snowflake_names)
+        only_azure = sorted(azure_names - snowflake_names)
+        only_snowflake = sorted(snowflake_names - azure_names)
+
+        if primary_key.upper() not in common_names:
+            raise RuntimeError(
+                f"Primary key {primary_key} is missing from "
+                "the common columns"
+            )
+
+        # Use the same business columns in the same order on both sides.
+        azure_select = [azure_map[name] for name in common_names]
+        snowflake_select = [
+            snowflake_map[name] for name in common_names
+        ]
+        actual_pk = snowflake_map[primary_key.upper()]
+
+        azure_count = get_azure_count(azure, table)
+        snowflake_count = get_snowflake_count(
+            snowflake, snowflake_table
+        )
+
+        source_total, source_hash, source_sample = read_azure_rows(
+            azure, table, azure_select, primary_key
+        )
+        target_total, target_hash, target_sample = read_snowflake_rows(
+            snowflake, snowflake_table, snowflake_select, actual_pk
+        )
+
+        # Compare the 100 sampled rows by position and column.
+        changed_records = 0
+        changed_cells = 0
+        sample_details = []
+
+        for index in range(max(len(source_sample), len(target_sample))):
+            if (
+                index >= len(source_sample)
+                or index >= len(target_sample)
+            ):
+                changed_records += 1
+                sample_details.append({
+                    "sample_row": index + 1,
+                    "issue": "Sample row exists on only one side",
+                })
+                continue
+
+            source_row = source_sample[index]
+            target_row = target_sample[index]
+            differences = []
+
+            for col_index, col_name in enumerate(common_names):
+                source_value = normalize(source_row[col_index])
+                target_value = normalize(target_row[col_index])
+
+                if source_value != target_value:
+                    changed_cells += 1
+                    differences.append({
+                        "column": col_name,
+                        "azure_value": source_value,
+                        "snowflake_value": target_value,
+                    })
+
+            if differences:
+                changed_records += 1
+                sample_details.append({
+                    "sample_row": index + 1,
+                    "primary_key": normalize(
+                        source_row[common_names.index(primary_key.upper())]
+                    ),
+                    "differences": differences,
+                })
+
+        row_count_match = azure_count == snowflake_count
+        streamed_count_match = (
+            source_total == azure_count
+            and target_total == snowflake_count
+        )
+        hash_match = source_hash == target_hash
+        sample_match = (
+            len(source_sample) == min(SAMPLE_SIZE, azure_count)
+            and len(target_sample) == min(SAMPLE_SIZE, snowflake_count)
+            and changed_records == 0
+        )
+        columns_match = not only_azure and not only_snowflake
+
+        passed = all([
+            row_count_match,
+            streamed_count_match,
+            hash_match,
+            sample_match,
+            columns_match,
+        ])
+
+        result.update({
+            "azure_row_count": azure_count,
+            "snowflake_row_count": snowflake_count,
+            "streamed_azure_rows": source_total,
+            "streamed_snowflake_rows": target_total,
+            "row_count_match": row_count_match,
+            "hash_comparison": {
+                "method": "SHA-256 digest over all rows ordered by primary key",
+                "azure_hash": source_hash,
+                "snowflake_hash": target_hash,
+                "match": hash_match,
+            },
+            "sample_size_requested": SAMPLE_SIZE,
+            "sample_rows_compared": min(
+                len(source_sample), len(target_sample)
+            ),
+            "sample_match": sample_match,
+            "changed_sample_records": changed_records,
+            "changed_sample_cells": changed_cells,
+            "sample_differences": sample_details,
+            "columns_missing_in_snowflake": only_azure,
+            "columns_missing_in_azure": only_snowflake,
+            "columns_match": columns_match,
+            "status": "PASS" if passed else "FAIL",
+        })
+
+    except Exception as error:
+        result.update({
+            "status": "ERROR",
+            "error": str(error),
+        })
+
+    print("Status:", result["status"])
+    if "azure_row_count" in result:
+        print(
+            "Azure rows:", result["azure_row_count"],
+            "| Snowflake rows:", result["snowflake_row_count"],
+        )
+        print("All-row hash match:", result["hash_comparison"]["match"])
+        print("Sample column comparison:", result["sample_match"])
+
+    return result
+
+
+def main():
+    azure = None
+    snowflake = None
+    report = {
+        "project": "Azure SQL to Snowflake Migration Validation",
+        "sample_size": SAMPLE_SIZE,
+        "tables": [],
+    }
+
+    try:
+        print("Connecting to Azure SQL...")
+        azure = connect_azure()
+        print("Azure SQL connected.")
+
+        print("Connecting to Snowflake...")
+        snowflake = connect_snowflake()
+        print("Snowflake connected.")
+
+        for table, primary_key in TABLES.items():
+            result = validate_table(
+                azure, snowflake, table, primary_key
+            )
+            report["tables"].append(result)
+
+    except Exception as error:
+        report["connection_or_run_error"] = str(error)
+        print("\nConnection/run error:", error)
+
+    finally:
+        if azure is not None:
+            azure.close()
+        if snowflake is not None:
+            snowflake.close()
+
+        report["overall_status"] = (
+            "PASS"
+            if len(report["tables"]) == len(TABLES)
+            and all(t["status"] == "PASS" for t in report["tables"])
+            else "FAIL"
+        )
+
+        with open(REPORT_FILE, "w", encoding="utf-8") as file:
+            json.dump(report, file, indent=2, default=str)
+
+        print(f"\nReport saved to: {os.path.abspath(REPORT_FILE)}")
+        print("Overall status:", report["overall_status"])
+
+
+if __name__ == "__main__":
+    main()
